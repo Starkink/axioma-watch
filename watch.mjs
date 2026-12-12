@@ -2,17 +2,18 @@
 //
 // Сайт axiomaschool.com и кабинет lk.axiomaschool.com живут на Amvera и
 // следят друг за другом. Но если ляжет Amvera целиком, сообщить некому.
-// Этот скрипт запускает GitHub раз в 5 минут (.github/workflows/watch.yml):
-// две неудачи подряд — тревога в Telegram через бота службы, починили —
-// «СНОВА РАБОТАЕТ» с временем простоя. Пока лежит — напоминание раз в час.
+// GitHub запускает проверку по расписанию (.github/workflows/watch.yml).
+// Две неудачи подряд открывают карточку. Дальше только правим её.
 //
 // Состояние между запусками — state.json (кэш GitHub Actions).
 // Настройки — в закрытых секретах и переменных репозитория.
 
 import fs from 'node:fs';
+import { pathToFileURL } from 'node:url';
 
 const STATE = process.env.WATCH_STATE || 'state.json';
 const CONFIRM = 2;
+const MAX_GAP_MS = 30 * 60_000;
 const REMIND_MS = 60 * 60_000;
 const token = String(process.env.ALERT_TELEGRAM_TOKEN || '').trim();
 const chat = String(process.env.ALERT_TELEGRAM_CHAT || '').trim();
@@ -21,22 +22,17 @@ const TARGETS = [
   {
     key: 'site', name: 'Сайт', host: 'axiomaschool.com',
     probes: [{ url: 'https://axiomaschool.com/', html: 'Axioma' }],
-    impact: 'Не открывается сайт школы: заявки, опросник, цены, страницы предметов.',
     steps: ['Amvera → приложение сайта (Axioma) → «Журнал»: последняя ошибка.', 'Процесс не поднимается — «Перезапустить».', 'Шла выкладка — «Журнал сборки»: чем кончилась.'],
   },
   {
     key: 'cabinet', name: 'Кабинет', host: 'lk.axiomaschool.com',
     probes: [{ url: 'https://lk.axiomaschool.com/health', health: true }, { url: 'https://lk.axiomaschool.com/', html: 'Axioma' }],
-    impact: 'Не открывается личный кабинет: уроки, вход, домашка, доска.',
     steps: ['Amvera → приложение кабинета (Axioma Lk) → «Журнал»: последняя ошибка.', 'Процесс не поднимается — «Перезапустить».', '503 — смотреть проект базы данных в Amvera.', 'Шла выкладка — «Журнал сборки»: обычно кабинет поднимается за 5–8 минут.'],
   },
 ];
 
 const clock = (ms) => new Intl.DateTimeFormat('ru-RU', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Moscow' }).format(new Date(ms));
-function duration(ms) {
-  const min = Math.max(1, Math.round(ms / 60_000));
-  return min < 60 ? `${min} мин` : `${Math.floor(min / 60)} ч${min % 60 ? ` ${min % 60} мин` : ''}`;
-}
+const pause = () => new Promise((resolve) => setTimeout(resolve, Number(process.env.WATCH_RETRY_MS ?? 20_000)));
 
 /** Одна проба с причиной, понятной человеку. */
 async function probeOnce(p) {
@@ -47,9 +43,7 @@ async function probeOnce(p) {
       let body = {};
       try { body = JSON.parse(text); } catch {}
       if (res.ok && body.status === 'ok') return { ok: true };
-      if (res.status === 503) return { ok: false, reason: 'кабинет жив, но не видит базу данных (503)' };
     } else if (res.ok && text.includes(p.html)) return { ok: true };
-    if ([502, 503, 504].includes(res.status)) return { ok: false, reason: `${res.status}: Amvera не достучалась до приложения — оно упало, перезапускается или не собралось` };
     if (res.ok) return { ok: false, reason: `${p.url} открывается, но страница пустая или не та` };
     return { ok: false, reason: `${p.url} отвечает ${res.status}` };
   } catch (err) {
@@ -66,7 +60,7 @@ async function probeOnce(p) {
 async function probe(t) {
   for (const p of t.probes) {
     let r = await probeOnce(p);
-    if (!r.ok) { await new Promise((ok) => setTimeout(ok, Number(process.env.WATCH_RETRY_MS ?? 20_000))); r = await probeOnce(p); }
+    if (!r.ok) { await pause(); r = await probeOnce(p); }
     if (!r.ok) return r;
   }
   return { ok: true };
@@ -82,19 +76,30 @@ async function telegram(method, body) {
   return data.result;
 }
 
-async function say(text, { thread, replyTo } = {}) {
+async function say(text, thread) {
+  if (/^\d+$/.test(chat)) thread = null;
   const send = (t) => telegram('sendMessage', {
     chat_id: chat, text, parse_mode: 'HTML',
     ...(t ? { message_thread_id: t } : {}),
-    ...(replyTo ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {}),
   });
   try {
     return (await send(thread))?.message_id ?? null;
   } catch (err) {
     // Тема могла пропасть — тогда в общий чат, лишь бы дошло.
-    if (thread) try { return (await send(null))?.message_id ?? null; } catch {}
+    if (thread && /thread not found/i.test(err.message)) try { return (await send(null))?.message_id ?? null; } catch {}
     console.error('В Telegram не ушло:', err.message);
     return null;
+  }
+}
+
+async function updateCard(messageId, text) {
+  try {
+    await telegram('editMessageText', { chat_id: chat, message_id: messageId, text, parse_mode: 'HTML' });
+    return true;
+  } catch (err) {
+    if (/not modified|message to edit not found/i.test(err.message)) return true;
+    console.error('Ошибка обновления карточки:', err.message);
+    return false;
   }
 }
 
@@ -102,11 +107,23 @@ function load() {
   try { return JSON.parse(fs.readFileSync(STATE, 'utf8')); } catch { return {}; }
 }
 
-async function main() {
+export async function main() {
   const state = load();
   state.targets ??= {};
   const results = {};
-  for (const t of TARGETS) results[t.key] = await probe(t);
+  await Promise.all(TARGETS.map(async (t) => {
+    const s = state.targets[t.key];
+    let r = await probe(t);
+    // GitHub иногда запускает проверки с перерывом в несколько часов.
+    // После паузы подтверждаем повторный сбой заново прямо в этом запуске.
+    const stale = !r.ok && s?.fails && !s.downSince && Date.now() - s.firstFail > MAX_GAP_MS;
+    if (stale || (r.ok && s?.msgId)) {
+      if (stale) s.firstFail = Date.now();
+      await pause();
+      r = await probe(t);
+    }
+    results[t.key] = r;
+  }));
 
   // Номера тем группы службы узнаём у кабинета, пока он жив.
   if (results.cabinet.ok) {
@@ -126,10 +143,10 @@ async function main() {
     console.log(`${t.name}: ${r.ok ? 'работает' : `не работает — ${r.reason}`}`);
 
     if (r.ok) {
-      if (s.downSince) {
-        const text = `<b>СНОВА РАБОТАЕТ · ${t.name}</b>\n${t.host} снова открывается. Простой ${duration(now - s.downSince)}. Делать ничего не нужно.\n<i>проверка снаружи, GitHub</i>`;
-        await say(text, { thread: urgent ?? thread, replyTo: s.msgId });
-        if (s.msgId) await telegram('unpinChatMessage', { chat_id: chat, message_id: s.msgId }).catch(() => {});
+      if (s.msgId) {
+        const text = `<b>РЕШЕНО · ${t.name}</b>\nGitHub дважды открыл ${t.host}. Последняя проверка ${clock(now)} МСК.`;
+        if (!await updateCard(s.msgId, text)) continue;
+        await telegram('unpinChatMessage', { chat_id: chat, message_id: s.msgId }).catch(() => {});
       }
       state.targets[t.key] = { fails: 0 };
       continue;
@@ -138,29 +155,31 @@ async function main() {
     s.fails += 1;
     s.firstFail ??= now;
     if (s.fails < CONFIRM) continue;
-    if (!s.downSince) {
-      s.downSince = s.firstFail;
-      s.lastRemind = now;
+    if (!s.msgId || now - (s.lastRemind ?? 0) > REMIND_MS) {
+      s.downSince ??= s.firstFail;
       const text = [
-        `<b>КРИТИЧНО · ${t.name} не открывается</b>`,
-        `Что не работает: ${t.impact}`,
-        `Почему: ${r.reason}`,
-        ...(allDown ? ['Не открывается ни сайт, ни кабинет — похоже, сбой у самой Amvera. Проверить amvera.ru и их Telegram-канал.'] : []),
-        'Что делать:',
-        ...t.steps.map((step, i) => `${i + 1}. ${step}`),
-        `<i>с ${clock(s.downSince)} МСК · проверка снаружи, GitHub</i>`,
+        `<b>КРИТИЧНО · ${t.name}</b>`,
+        `GitHub не смог открыть ${t.host}. ${r.reason}.`,
+        ...(allDown ? ['Оба адреса недоступны из GitHub. Возможна проблема с сетью самой проверки.'] : []),
+        ...[`Проверить ${t.host} из другой сети.`, ...t.steps].map((step, i) => `${i + 1}. ${step}`),
+        `<i>Проверка ${clock(now)} МСК</i>`,
       ].join('\n');
-      s.msgId = await say(text, { thread: urgent ?? thread });
-      if (s.msgId) await telegram('pinChatMessage', { chat_id: chat, message_id: s.msgId, disable_notification: true }).catch(() => {});
-    } else if (now - (s.lastRemind ?? 0) > REMIND_MS) {
-      s.lastRemind = now;
-      await say(`<b>КРИТИЧНО · ${t.name}</b> — всё ещё не открывается, уже ${duration(now - s.downSince)}. ${r.reason}.`, { thread: urgent ?? thread, replyTo: s.msgId });
+      if (s.msgId) {
+        if (await updateCard(s.msgId, text)) s.lastRemind = now;
+      } else {
+        s.msgId = await say(text, urgent ?? thread);
+        if (s.msgId) {
+          s.lastRemind = now;
+          await telegram('pinChatMessage', { chat_id: chat, message_id: s.msgId, disable_notification: true }).catch(() => {});
+        }
+      }
     }
   }
 
   fs.writeFileSync(STATE, JSON.stringify(state, null, 2));
 }
 
-if (process.env.WATCH_TEST === 'true') await say(`<b>Проверка связи</b>
-Наблюдатель снаружи на месте: раз в 5 минут смотрит сайт и кабинет.`);
-await main();
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  if (process.env.WATCH_TEST === 'true') await say('<b>Проверка связи</b>\nВнешняя проверка сайта и кабинета настроена.');
+  await main();
+}
